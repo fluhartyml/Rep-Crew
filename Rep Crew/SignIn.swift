@@ -116,9 +116,14 @@ struct SignInView: View {
                 switch result {
                 case .success(let authorization):
                     guard let credential = authorization.credential as? ASAuthorizationAppleIDCredential else { failed = true; return }
-                    // Apple gives the name only the first time; keep a name already typed in Settings.
-                    if name.trimmingCharacters(in: .whitespaces).isEmpty, let given = credential.fullName?.givenName {
-                        name = given
+                    // Apple gives the name only the first time; keep a name already typed in Settings (RC.002).
+                    if name.trimmingCharacters(in: .whitespaces).isEmpty, let components = credential.fullName {
+                        let formatted = PersonNameComponentsFormatter().string(from: components).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !formatted.isEmpty {
+                            name = formatted
+                        } else if let given = components.givenName?.trimmingCharacters(in: .whitespacesAndNewlines), !given.isEmpty {
+                            name = given
+                        }
                     }
                     // Apple gives the email only the first time too; it's offered on the application.
                     if let email = credential.email { UserDefaults.standard.set(email, forKey: CrewSettings.appleEmail) }
@@ -176,5 +181,6 @@ struct NameView: View {
         let trimmed = typed.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
         name = trimmed
+        Task { await MyProfile.saveIfChanged() }
     }
 }

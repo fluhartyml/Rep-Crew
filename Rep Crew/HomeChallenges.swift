@@ -132,5 +132,8 @@ private struct HomeGoalRow: View {
         entry.goal = goal
         context.insert(entry)
         try? context.save()
+        if goal.unit.isTimed {
+            HealthSets.saveQuickSetIfEnabled(exercise: goal.name, reps: count)
+        }
     }
 }

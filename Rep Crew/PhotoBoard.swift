@@ -192,10 +192,12 @@ struct PhotoBoardSection: View {
     /// Only people in the challenge add photos.
     let canAdd: Bool
 
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(CrewSettings.name) private var name = ""
     @State private var photos: [CrewPhoto] = []
-    @State private var picked: PhotosPickerItem?
+    @State private var picked: [PhotosPickerItem] = []
     @State private var uploading = false
+    @State private var uploadStatus = "Sharing your photo…"
     @State private var failed = false
     @State private var viewing: CrewPhoto?
     @State private var saveNote: String?
@@ -218,8 +220,8 @@ struct PhotoBoardSection: View {
                         }
                         .disabled(uploading)
                     }
-                    PhotosPicker(selection: $picked, matching: .images) {
-                        Label("Choose Photo", systemImage: "photo.on.rectangle").font(AppFont.bodyBold)
+                    PhotosPicker(selection: $picked, maxSelectionCount: 5, matching: .images) {
+                        Label("Choose Photos (Up to 5)", systemImage: "photo.on.rectangle.angled").font(AppFont.bodyBold)
                     }
                     .disabled(uploading)
                     ChooseFromMediaButton { _, image in Task { await upload(image) } }
@@ -228,7 +230,7 @@ struct PhotoBoardSection: View {
                 if uploading {
                     HStack(spacing: 12) {
                         ProgressView()
-                        Text("Sharing your photo…").font(AppFont.body)
+                        Text(uploadStatus).font(AppFont.body)
                     }
                 } else if failed {
                     Text("It didn't upload. Check iCloud in Settings and try again.").font(AppFont.body)
@@ -237,39 +239,38 @@ struct PhotoBoardSection: View {
                 if photos.isEmpty {
                     if !canAdd { Text("No photos yet.").font(AppFont.body) }
                 } else {
-                    ScrollView(.horizontal) {
-                        LazyHStack(spacing: 10) {
-                            ForEach(photos) { photo in
-                                Button { viewing = photo } label: { thumbnail(photo) }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("Photo from \(photo.senderName)")
-                                    .contextMenu {
-                                        Button { Task { await save(photo) } } label: {
-                                            Label("Save to Photos", systemImage: "square.and.arrow.down")
-                                        }
+                    // RC.007: Clean adaptive grid of photos; tapping any opens the swipeable gallery.
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 92, maximum: 140), spacing: 10)], spacing: 10) {
+                        ForEach(photos) { photo in
+                            Button { viewing = photo } label: { thumbnail(photo) }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Photo from \(photo.senderName)")
+                                .contextMenu {
+                                    Button { Task { await save(photo) } } label: {
+                                        Label("Save to Photos", systemImage: "square.and.arrow.down")
                                     }
-                            }
+                                }
                         }
-                        .padding(.vertical, 4)
                     }
-                    .scrollIndicators(.hidden)
+                    .padding(.vertical, 4)
                 }
             } header: {
                 Text("Photos").font(AppFont.bodyBold).textCase(nil)
             }
             .task(id: crewID) { await load() }
-            .onChange(of: picked) { _, item in
-                guard let item else { return }
-                Task {
-                    if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
-                        await upload(image)
-                    }
-                    picked = nil
-                }
+            .task(id: CrewCloud.shared.syncRevision) { await load() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { Task { await load() } }
+            }
+            .onChange(of: picked) { _, items in
+                guard !items.isEmpty else { return }
+                let batch = Array(items.prefix(5))
+                picked = []
+                Task { await uploadBatch(batch) }
             }
             .sheet(item: $viewing) { photo in
-                PhotoViewer(photo: photo, isMine: photo.senderID == CrewCloud.shared.myID, isLeader: isLeader) { action in
-                    await act(action, on: photo)
+                PhotoGalleryViewer(photos: photos, initialID: photo.id, myID: CrewCloud.shared.myID, isLeader: isLeader) { action, target in
+                    await act(action, on: target)
                 }
             }
         }
@@ -325,6 +326,7 @@ struct PhotoBoardSection: View {
 
     private func upload(_ image: UIImage) async {
         uploading = true
+        uploadStatus = "Sharing your photo…"
         failed = false
         saveNote = nil
         if await ContentFilter.isSensitive(image) {
@@ -340,6 +342,36 @@ struct PhotoBoardSection: View {
         }
         uploading = false
     }
+
+    /// Uploads up to 5 JPEG-compressed photos in sequence (RC.007).
+    private func uploadBatch(_ items: [PhotosPickerItem]) async {
+        uploading = true
+        failed = false
+        saveNote = nil
+        let me = name.trimmingCharacters(in: .whitespaces)
+        let sender = me.isEmpty ? "A crew member" : me
+        var uploadedCount = 0
+        var skippedSensitive = 0
+        for (index, item) in items.prefix(5).enumerated() {
+            uploadStatus = items.count > 1 ? "Sharing photo \(index + 1) of \(items.count)…" : "Sharing your photo…"
+            guard let data = try? await item.loadTransferable(type: Data.self),
+                  let image = UIImage(data: data) else { continue }
+            if await ContentFilter.isSensitive(image) {
+                skippedSensitive += 1
+                continue
+            }
+            if await CrewCloud.shared.postPhoto(image, crewID: crewID, senderName: sender) {
+                uploadedCount += 1
+            } else {
+                failed = true
+            }
+        }
+        if skippedSensitive > 0 {
+            saveNote = skippedSensitive == 1 ? "1 photo couldn't be shared with the crew." : "\(skippedSensitive) photos couldn't be shared with the crew."
+        }
+        if uploadedCount > 0 { await load() }
+        uploading = false
+    }
 }
 
 enum PhotoAction: String, Identifiable {
@@ -347,97 +379,143 @@ enum PhotoAction: String, Identifiable {
     var id: String { rawValue }
 }
 
-private struct PhotoViewer: View {
+/// Swipeable full-screen gallery for challenge photos with visible labeled actions (RC.007, zero ⋯ menu).
+private struct PhotoGalleryViewer: View {
     @Environment(\.dismiss) private var dismiss
-    let photo: CrewPhoto
-    let isMine: Bool
+    let photos: [CrewPhoto]
+    let myID: String?
     let isLeader: Bool
-    let perform: (PhotoAction) async -> Bool
+    let perform: (PhotoAction, CrewPhoto) async -> Bool
 
-    @State private var full: UIImage?
+    @State private var selectedID: String
+    @State private var fullImages: [String: UIImage] = [:]
     @State private var confirming: PhotoAction?
     @State private var failed = false
     @State private var saveNote: String?
 
+    init(photos: [CrewPhoto], initialID: String, myID: String?, isLeader: Bool, perform: @escaping (PhotoAction, CrewPhoto) async -> Bool) {
+        self.photos = photos
+        self.myID = myID
+        self.isLeader = isLeader
+        self.perform = perform
+        _selectedID = State(initialValue: initialID)
+    }
+
+    private var currentPhoto: CrewPhoto? {
+        photos.first { $0.id == selectedID } ?? photos.first
+    }
+
+    private var currentIsMine: Bool {
+        guard let photo = currentPhoto else { return false }
+        return photo.senderID == myID
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                if let image = full ?? photo.thumb {
-                    Image(uiImage: image).resizable().scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
+            ScrollView {
+                VStack(spacing: 16) {
+                    TabView(selection: $selectedID) {
+                        ForEach(photos) { photo in
+                            VStack(spacing: 10) {
+                                if let image = fullImages[photo.id] ?? photo.thumb {
+                                    Image(uiImage: image).resizable().scaledToFit()
+                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                        .frame(maxHeight: 380)
+                                }
+                                if fullImages[photo.id] == nil { ProgressView() }
+                                Text("\(photo.senderName) · \(photo.takenAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(AppFont.body)
+                            }
+                            .tag(photo.id)
+                            .task {
+                                if fullImages[photo.id] == nil, let loaded = await CrewCloud.shared.fullPhoto(photo.id) {
+                                    fullImages[photo.id] = loaded
+                                }
+                            }
+                        }
+                    }
+                    .tabViewStyle(.page(indexDisplayMode: photos.count > 1 ? .automatic : .never))
+                    .frame(height: 440)
+
+                    if let saveNote { Text(saveNote).font(AppFont.body) }
+                    if failed {
+                        Text("That didn't go through. Check iCloud in Settings and try again.").font(AppFont.body)
+                    }
+
+                    if let photo = currentPhoto {
+                        VStack(spacing: 10) {
+                            Button {
+                                guard let full = fullImages[photo.id] else { return }
+                                Task {
+                                    saveNote = await CrewCloud.saveToLibrary(full)
+                                        ? "Saved to Photos."
+                                        : "It wasn't saved. Allow Rep Crew to add photos in the iPhone Settings app."
+                                }
+                            } label: {
+                                Label("Save to Photos", systemImage: "square.and.arrow.down")
+                                    .font(AppFont.bodyBold).frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(fullImages[photo.id] == nil)
+
+                            if currentIsMine || isLeader {
+                                Button(role: .destructive) { confirming = .remove } label: {
+                                    Label("Remove Photo", systemImage: "trash")
+                                        .font(AppFont.bodyBold).frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+
+                            if !currentIsMine {
+                                Button { confirming = .report } label: {
+                                    Label("Report Photo", systemImage: "exclamationmark.bubble")
+                                        .font(AppFont.bodyBold).frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+
+                                Button(role: .destructive) { confirming = .block } label: {
+                                    Label("Block \(photo.senderName)", systemImage: "hand.raised.fill")
+                                        .font(AppFont.bodyBold).frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+
+                                if isLeader {
+                                    Button(role: .destructive) { confirming = .ban } label: {
+                                        Label("Remove Photo and Ban \(photo.senderName)", systemImage: "person.fill.xmark")
+                                            .font(AppFont.bodyBold).frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
+                            }
+                        }
+                    }
                 }
-                if full == nil { ProgressView() }
-                Text("\(photo.senderName) · \(photo.takenAt.formatted(date: .abbreviated, time: .shortened))")
-                    .font(AppFont.body)
-                if let saveNote { Text(saveNote).font(AppFont.body) }
-                if failed {
-                    Text("That didn't go through. Check iCloud in Settings and try again.").font(AppFont.body)
-                }
-                Spacer(minLength: 0)
+                .padding()
             }
-            .padding()
-            .navigationTitle("Photo")
+            .navigationTitle(photos.count > 1 ? "Photos (\(photos.count))" : "Photo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }.font(AppFont.bodyBold)
                 }
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        guard let full else { return }
-                        Task {
-                            saveNote = await CrewCloud.saveToLibrary(full)
-                                ? "Saved to Photos."
-                                : "It wasn't saved. Allow Rep Crew to add photos in the iPhone Settings app."
-                        }
-                    } label: {
-                        Image(systemName: "square.and.arrow.down").font(AppFont.bodyBold)
-                    }
-                    .disabled(full == nil)
-                    .accessibilityLabel("Save to Photos")
-                }
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        if isMine || isLeader {
-                            Button(role: .destructive) { confirming = .remove } label: {
-                                Label("Remove Photo", systemImage: "trash")
-                            }
-                        }
-                        if !isMine {
-                            Button { confirming = .report } label: {
-                                Label("Report Photo", systemImage: "exclamationmark.bubble")
-                            }
-                            Button { confirming = .block } label: {
-                                Label("Block \(photo.senderName)", systemImage: "hand.raised.fill")
-                            }
-                            if isLeader {
-                                Button(role: .destructive) { confirming = .ban } label: {
-                                    Label("Remove Photo and Ban \(photo.senderName)", systemImage: "person.fill.xmark")
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle").font(AppFont.bodyBold)
-                    }
-                    .accessibilityLabel("More")
-                }
             }
             .confirmationDialog(question, isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
                                 titleVisibility: .visible, presenting: confirming) { action in
                 Button(buttonTitle(action), role: .destructive) {
-                    Task { if await perform(action) { dismiss() } else { failed = true } }
+                    guard let photo = currentPhoto else { return }
+                    Task { if await perform(action, photo) { dismiss() } else { failed = true } }
                 }
             }
-            .task { full = await CrewCloud.shared.fullPhoto(photo.id) }
         }
     }
 
     private var question: String {
+        let sender = currentPhoto?.senderName ?? "this member"
         switch confirming {
         case .remove: return "Remove this photo for the whole crew?"
         case .report: return "Report this photo to the developer?"
-        case .block: return "Block \(photo.senderName)?"
-        case .ban: return "Remove this photo and ban \(photo.senderName) from the challenge?"
+        case .block: return "Block \(sender)?"
+        case .ban: return "Remove this photo and ban \(sender) from the challenge?"
         case nil: return ""
         }
     }

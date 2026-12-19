@@ -60,6 +60,8 @@ final class CrewCloud {
     var knownLevels: [String: Int] = [:]
     /// Photos the head coach set for people, by iCloud ID (Profile.swift). Loaded on connect.
     var avatarOverrides: [String: UIImage] = [:]
+    /// Bumped whenever a remote CloudKit push arrives so open views refresh immediately (RC.003).
+    var syncRevision: Int = 0
 
     func connect() async {
         if myID != nil { return }
@@ -265,5 +267,211 @@ final class CrewCloud {
                             challenge: .init(crewID: record.recordID.recordName, title: title, startDay: startDay, days: days, goals: goals))
         invite.fromID = record["leaderID"] as? String
         return invite
+    }
+
+    // MARK: Join Code Lookup (RC.001)
+
+    /// Finds any active challenge (public or private) matching a 6-character join code or full crewID.
+    func findChallenge(byJoinCode rawCode: String) async -> Invite? {
+        await connect()
+        guard myID != nil else { return nil }
+        let normalized = rawCode.filter { $0.isLetter || $0.isNumber }.uppercased()
+        guard normalized.count >= 4 else { return nil }
+        // Direct exact record lookup first if someone pasted the full crewID.
+        if let direct = try? await db.record(for: CKRecord.ID(recordName: rawCode.trimmingCharacters(in: .whitespacesAndNewlines))),
+           let invite = Self.invite(from: direct) {
+            return invite
+        }
+        let query = CKQuery(recordType: "CrewChallenge", predicate: NSPredicate(format: "endsAt > %@", Date.now as NSDate))
+        guard let (results, _) = try? await db.records(matching: query, resultsLimit: 200) else { return nil }
+        for record in results.compactMap({ try? $0.1.get() }) {
+            let cleanID = record.recordID.recordName.filter { $0.isLetter || $0.isNumber }.uppercased()
+            if cleanID.hasPrefix(normalized), let invite = Self.invite(from: record) {
+                return invite
+            }
+        }
+        return nil
+    }
+
+    // MARK: Push Subscriptions for Public Challenges & Photos (RC.003)
+
+    /// Saves subscriptions individually so a single missing record type or partial error never blocks others.
+    func saveSubscriptionsResiliently(_ subscriptions: [CKQuerySubscription]) async {
+        for sub in subscriptions {
+            do {
+                _ = try await db.modifySubscriptions(saving: [sub], deleting: [])
+            } catch let error as CKError where error.code == .unknownItem || error.code == .partialFailure {
+                // Record type may not exist yet in Development; next sync picks it up.
+            } catch {
+                // Keep going so remaining subscriptions still register.
+            }
+        }
+    }
+
+    /// Notifies this phone when a new public challenge is created (RC.003).
+    func subscribeToPublicChallenges() async {
+        await connect()
+        guard myID != nil else { return }
+        let id = NotificationSettings.publicChallenges
+        guard NotificationSettings.isOn(id) else {
+            _ = try? await db.modifySubscriptions(saving: [], deleting: [id])
+            return
+        }
+        let sub = CKQuerySubscription(recordType: "CrewChallenge",
+                                      predicate: NSPredicate(format: "isPublic == 1"),
+                                      subscriptionID: id,
+                                      options: [.firesOnRecordCreation])
+        let info = CKSubscription.NotificationInfo()
+        info.shouldSendContentAvailable = true
+        info.titleLocalizationKey = "New public challenge"
+        info.alertLocalizationKey = "%1$@ started %2$@"
+        info.alertLocalizationArgs = ["leaderName", "title"]
+        info.soundName = "default"
+        sub.notificationInfo = info
+        await saveSubscriptionsResiliently([sub])
+    }
+
+    /// Notifies this phone when someone shares a photo in any of your active challenges (RC.003).
+    func subscribeToPhotos(crewIDs: [String]) async {
+        await connect()
+        guard myID != nil else { return }
+        let unique = Array(Set(crewIDs)).filter { !$0.isEmpty && NotificationSettings.isOn("crew-\($0)") }
+        let subs: [CKQuerySubscription] = unique.map { crewID in
+            let sub = CKQuerySubscription(recordType: "CrewPhoto",
+                                          predicate: NSPredicate(format: "crewID == %@", crewID),
+                                          subscriptionID: "photo-\(crewID)",
+                                          options: [.firesOnRecordCreation])
+            let info = CKSubscription.NotificationInfo()
+            info.shouldSendContentAvailable = true
+            info.titleLocalizationKey = "New crew photo"
+            info.alertLocalizationKey = "%1$@ shared a photo."
+            info.alertLocalizationArgs = ["senderName"]
+            info.soundName = "default"
+            sub.notificationInfo = info
+            return sub
+        }
+        let keep = Set(subs.map(\.subscriptionID))
+        if let existing = try? await db.allSubscriptions() {
+            let stale = existing.map(\.subscriptionID).filter { $0.hasPrefix("photo-") && !keep.contains($0) }
+            if !stale.isEmpty { _ = try? await db.modifySubscriptions(saving: [], deleting: stale) }
+        }
+        await saveSubscriptionsResiliently(subs)
+    }
+
+    // MARK: Head Coach Visibility & All-Crew Notifications (RC.005)
+
+    struct HeadCoachChallengeItem: Identifiable, Hashable {
+        let listing: CrewListing
+        let isPublic: Bool
+        var id: String { listing.id }
+    }
+
+    struct HeadCoachRepLog: Identifiable {
+        let id: String
+        let memberID: String
+        let memberName: String
+        let dayNumber: Int
+        let reps: Int
+        let complete: Bool
+        let streak: Int
+        let updatedAt: Date
+    }
+
+    /// Head Coach (level 255): read visibility across ALL challenges (both public and private).
+    func allChallengesForHeadCoach() async -> [HeadCoachChallengeItem] {
+        await connect()
+        guard GodMode.isOwner else { return [] }
+        let query = CKQuery(recordType: "CrewChallenge", predicate: NSPredicate(format: "endsAt > %@", Date.now as NSDate))
+        guard let (results, _) = try? await db.records(matching: query, resultsLimit: 200) else { return [] }
+        return results.compactMap { try? $0.1.get() }.compactMap { record in
+            guard let invite = Self.invite(from: record), let info = invite.challenge else { return nil }
+            let listing = CrewListing(info: info, leaderID: invite.fromID ?? "", leaderName: invite.from)
+            let isPublic = (record["isPublic"] as? Int ?? 1) != 0
+            return HeadCoachChallengeItem(listing: listing, isPublic: isPublic)
+        }
+        .sorted { $0.listing.info.startDay > $1.listing.info.startDay }
+    }
+
+    /// Head Coach (level 255): all participants recorded for a challenge (Membership + Progress).
+    func participants(crewID: String) async -> [(id: String, name: String)] {
+        await connect()
+        guard GodMode.isOwner else { return [] }
+        var seen: [String: String] = [:]
+        let memQuery = CKQuery(recordType: "Membership", predicate: NSPredicate(format: "crewID == %@", crewID))
+        if let (results, _) = try? await db.records(matching: memQuery, resultsLimit: 200) {
+            for record in results.compactMap({ try? $0.1.get() }) {
+                if let id = record["memberID"] as? String {
+                    seen[id] = record["name"] as? String ?? "Crew member"
+                }
+            }
+        }
+        let progQuery = CKQuery(recordType: "Progress", predicate: NSPredicate(format: "crewID == %@", crewID))
+        if let (results, _) = try? await db.records(matching: progQuery, resultsLimit: 400) {
+            for record in results.compactMap({ try? $0.1.get() }) {
+                if let id = record["memberID"] as? String, seen[id] == nil {
+                    seen[id] = record["name"] as? String ?? "Crew member"
+                }
+            }
+        }
+        return seen.map { ($0.key, $0.value) }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Head Coach (level 255): all rep logs for a challenge across every day and participant.
+    func repLogs(crewID: String) async -> [HeadCoachRepLog] {
+        await connect()
+        guard GodMode.isOwner else { return [] }
+        let query = CKQuery(recordType: "Progress", predicate: NSPredicate(format: "crewID == %@", crewID))
+        guard let (results, _) = try? await db.records(matching: query, resultsLimit: 400) else { return [] }
+        return results.compactMap { try? $0.1.get() }.compactMap { record in
+            guard let memberID = record["memberID"] as? String else { return nil }
+            return HeadCoachRepLog(
+                id: record.recordID.recordName,
+                memberID: memberID,
+                memberName: record["name"] as? String ?? "Crew member",
+                dayNumber: record["dayNumber"] as? Int ?? 0,
+                reps: record["reps"] as? Int ?? 0,
+                complete: (record["complete"] as? Int ?? 0) != 0,
+                streak: record["streak"] as? Int ?? 0,
+                updatedAt: record.modificationDate ?? record.creationDate ?? .now
+            )
+        }
+        .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// Head Coach (level 255): opt-in subscription for all crew activity across challenges
+    /// the Head Coach is not directly participating in (RC.005).
+    func subscribeHeadCoachAllActivity() async {
+        await connect()
+        let ids = [NotificationSettings.headCoachProgressSub, NotificationSettings.headCoachMessagesSub]
+        guard GodMode.isOwner, NotificationSettings.headCoachNotifyAllActivity else {
+            _ = try? await db.modifySubscriptions(saving: [], deleting: ids)
+            return
+        }
+        let progressSub = CKQuerySubscription(recordType: "Progress",
+                                              predicate: NSPredicate(value: true),
+                                              subscriptionID: NotificationSettings.headCoachProgressSub,
+                                              options: [.firesOnRecordCreation, .firesOnRecordUpdate])
+        let pInfo = CKSubscription.NotificationInfo()
+        pInfo.shouldSendContentAvailable = true
+        pInfo.titleLocalizationKey = "Crew rep activity"
+        pInfo.alertLocalizationKey = "%1$@ logged reps on Day %2$@"
+        pInfo.alertLocalizationArgs = ["name", "dayNumber"]
+        pInfo.soundName = "default"
+        progressSub.notificationInfo = pInfo
+
+        let msgSub = CKQuerySubscription(recordType: "CrewMessage",
+                                         predicate: NSPredicate(format: "toID == %@", CrewMessage.everyone),
+                                         subscriptionID: NotificationSettings.headCoachMessagesSub,
+                                         options: [.firesOnRecordCreation])
+        let mInfo = CKSubscription.NotificationInfo()
+        mInfo.shouldSendContentAvailable = true
+        mInfo.titleLocalizationKey = "%1$@"
+        mInfo.titleLocalizationArgs = ["title"]
+        mInfo.alertLocalizationKey = "%1$@"
+        mInfo.alertLocalizationArgs = ["text"]
+        mInfo.soundName = "default"
+        msgSub.notificationInfo = mInfo
+
+        await saveSubscriptionsResiliently([progressSub, msgSub])
     }
 }

@@ -32,6 +32,16 @@ enum NotificationSettings {
     static let allCrews = "all-crews"
     /// Coaches: a new member sent their application (Application.swift).
     static let newMembers = "new-members"
+    /// New public challenges created by the crew (RC.003).
+    static let publicChallenges = "public-challenges"
+    /// Head Coach opt-in: notify on all crew activity across challenges (RC.005). Off by default.
+    static let headCoachNotifyAllActivityKey = "headCoachNotifyAllActivity"
+    static let headCoachProgressSub = "headcoach-all-activity"
+    static let headCoachMessagesSub = "headcoach-all-messages"
+
+    static var headCoachNotifyAllActivity: Bool {
+        UserDefaults.standard.bool(forKey: headCoachNotifyAllActivityKey)
+    }
 
     static func isOn(_ subscriptionID: String) -> Bool { !ids(offKey).contains(subscriptionID) }
     static var coachCrewIDs: Set<String> { ids(coachKey) }
@@ -47,6 +57,7 @@ struct NotificationSettingsView: View {
     @Query(sort: \Challenge.startDate, order: .reverse) private var challenges: [Challenge]
     @AppStorage(NotificationSettings.offKey) private var off = ""
     @AppStorage(NotificationSettings.coachKey) private var coachOn = ""
+    @AppStorage(NotificationSettings.headCoachNotifyAllActivityKey) private var headCoachAllActivity = false
     @State private var listings: [CrewListing] = []
     @State private var isCoach = false
     private var cloud = CrewCloud.shared
@@ -83,6 +94,7 @@ struct NotificationSettingsView: View {
                 Toggle(isOn: offBinding(NotificationSettings.replies)) { Text("Replies and messages to you").font(AppFont.body) }
                 Toggle(isOn: offBinding(NotificationSettings.invites)) { Text("Challenge invites").font(AppFont.body) }
                 Toggle(isOn: offBinding(NotificationSettings.allCrews)) { Text("Coach announcements").font(AppFont.body) }
+                Toggle(isOn: offBinding(NotificationSettings.publicChallenges)) { Text("New public challenges").font(AppFont.body) }
                 if leadsOne {
                     Toggle(isOn: offBinding(NotificationSettings.joinRequests)) { Text("Join requests").font(AppFont.body) }
                 }
@@ -91,6 +103,21 @@ struct NotificationSettingsView: View {
                 }
             } header: {
                 header("General")
+            }
+
+            if GodMode.isOwner {
+                Section {
+                    Toggle(isOn: $headCoachAllActivity) {
+                        Text("Notify on all crew activity").font(AppFont.body)
+                    }
+                    .onChange(of: headCoachAllActivity) { _, _ in
+                        Task { await cloud.subscribeHeadCoachAllActivity() }
+                    }
+                } header: {
+                    header("Head Coach")
+                } footer: {
+                    Text("Get notified about rep logs and crew messages even on challenges you are not directly participating in.").font(AppFont.body)
+                }
             }
 
             if isCoach {
@@ -154,7 +181,10 @@ struct NotificationSettingsView: View {
             switch id {
             case NotificationSettings.invites: await cloud.subscribeToInvites()
             case NotificationSettings.joinRequests: await cloud.subscribeToJoinRequests()
-            default: await cloud.subscribe(crewIDs: crewIDs, listedCrewIDs: listed)
+            case NotificationSettings.publicChallenges: await cloud.subscribeToPublicChallenges()
+            default:
+                await cloud.subscribe(crewIDs: crewIDs, listedCrewIDs: listed)
+                await cloud.subscribeToPhotos(crewIDs: crewIDs)
             }
         }
     }

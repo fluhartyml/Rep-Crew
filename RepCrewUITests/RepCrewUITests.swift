@@ -238,4 +238,102 @@ final class RepCrewUITests: XCTestCase {
         print("FINDGROUP plus shown: \(app.buttons["findGroupNew"].exists)")
         try audit(app, "Find a Group")
     }
+
+    // MARK: - RC.001–RC.007 Shakedown across Standard, XXXL, and AX3
+
+    private func runRCShakedown(sizeName: String, contentSizeCategory: String?) throws {
+        let app = XCUIApplication()
+        var args = [
+            "-UITestRobot",
+            "-agreementVersion", "999",
+            "-appleUserID", "ui-test-member",
+            "-yourName", "Test Member",
+            "-profileRestored", "YES",
+            "-applicationDone", "YES",
+            "-permissionSetupDone", "YES",
+        ]
+        if let contentSizeCategory {
+            args += ["-UIPreferredContentSizeCategoryName", contentSizeCategory]
+        }
+        app.launchArguments = args
+        app.launch()
+
+        let shotsDir = URL(fileURLWithPath: "/tmp/repcrew-shots")
+        try? FileManager.default.createDirectory(at: shotsDir, withIntermediateDirectories: true)
+        let deviceTag = UIDevice.current.name.replacingOccurrences(of: " ", with: "_")
+        func saveShot(_ label: String) {
+            let png = app.screenshot().pngRepresentation
+            let file = shotsDir.appendingPathComponent("\(deviceTag)_\(sizeName)_\(label).png")
+            try? png.write(to: file)
+            let att = XCTAttachment(screenshot: app.screenshot())
+            att.name = "\(sizeName)_\(label)"
+            att.lifetime = .keepAlways
+            add(att)
+        }
+
+        XCTAssertTrue(app.buttons["Home"].firstMatch.waitForExistence(timeout: 15), "Home tab never appeared")
+        app.buttons["Home"].firstMatch.tap()
+        XCTAssertFalse(app.buttons["More"].exists, "Found forbidden ellipsis More button on Home")
+        saveShot("01_Home")
+        try audit(app, "Home_\(sizeName)")
+
+        // RC.001: Join with Code button reachable (>= 44pt) and opens JoinWithCodeView
+        let joinCodeBtn = app.buttons["joinWithCodeButton"].firstMatch
+        var swipes = 0
+        while !(joinCodeBtn.exists && joinCodeBtn.isHittable) && swipes < 10 {
+            app.swipeUp()
+            swipes += 1
+        }
+        XCTAssertTrue(joinCodeBtn.exists, "Join with Code button missing on Home (RC.001)")
+        XCTAssertGreaterThanOrEqual(joinCodeBtn.frame.height, 44, "Join with Code touch target < 44pt")
+        joinCodeBtn.tap()
+        XCTAssertTrue(app.textFields["joinCodeField"].waitForExistence(timeout: 8), "Join code field missing")
+        XCTAssertTrue(app.buttons["findChallengeButton"].exists, "Find Challenge button missing")
+        saveShot("02_JoinWithCode")
+        try audit(app, "JoinWithCode_\(sizeName)")
+        app.buttons["Cancel"].firstMatch.tap()
+
+        // RC.002, RC.004, RC.006: Settings -> Display Name, Opt-in Contact (default off), Health Sync
+        let gear = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(gear.waitForExistence(timeout: 8), "Settings button missing")
+        gear.tap()
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 8), "Settings didn't open")
+        XCTAssertFalse(app.buttons["More"].exists, "Found forbidden ellipsis More button in Settings")
+
+        let scroller = app.collectionViews.firstMatch.exists ? app.collectionViews.firstMatch : app
+        let displayName = app.textFields["profileDisplayNameField"].firstMatch
+        swipes = 0
+        while !(displayName.exists && displayName.isHittable) && swipes < 22 {
+            scroller.swipeUp()
+            swipes += 1
+        }
+        XCTAssertTrue(displayName.exists, "Editable Display Name missing in Profile settings (RC.002)")
+        saveShot("03_Settings_Profile")
+        try audit(app, "SettingsProfile_\(sizeName)")
+
+        let healthToggle = app.switches["Sync Workouts with Apple Health"].firstMatch
+        swipes = 0
+        while !(healthToggle.exists && healthToggle.isHittable) && swipes < 22 {
+            scroller.swipeUp()
+            swipes += 1
+        }
+        XCTAssertTrue(healthToggle.exists, "Sync Workouts with Apple Health toggle missing (RC.004)")
+        saveShot("04_Settings_Health")
+        try audit(app, "SettingsHealth_\(sizeName)")
+        if app.buttons["Done"].firstMatch.exists && app.buttons["Done"].firstMatch.isHittable {
+            app.buttons["Done"].firstMatch.tap()
+        }
+    }
+
+    func testRCShakedownStandard() throws {
+        try runRCShakedown(sizeName: "Standard", contentSizeCategory: nil)
+    }
+
+    func testRCShakedownXXXL() throws {
+        try runRCShakedown(sizeName: "XXXL", contentSizeCategory: "UICTContentSizeCategoryExtraExtraExtraLarge")
+    }
+
+    func testRCShakedownAX3() throws {
+        try runRCShakedown(sizeName: "AX3", contentSizeCategory: "UICTContentSizeCategoryAccessibilityExtraLarge")
+    }
 }

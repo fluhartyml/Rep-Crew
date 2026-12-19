@@ -185,6 +185,7 @@ extension Challenge {
 
 struct HealthMatchView: View {
     @Environment(\.modelContext) private var context
+    @Environment(\.scenePhase) private var scenePhase
     @Query(sort: \Challenge.startDate, order: .reverse) private var challenges: [Challenge]
     @Query(sort: \HealthMatch.createdAt) private var matches: [HealthMatch]
     @State private var library = HealthLibrary.shared
@@ -196,7 +197,7 @@ struct HealthMatchView: View {
     var body: some View {
         List {
             Section {
-                Text("Pair a workout from Health with one of your exercises, then pick how it counts. Rep Crew uses the time and calories Health recorded and never changes them. Your own Rep Crew sets aren't listed, so nothing counts twice.")
+                Text("Two-way sync works at the Apple Health workout level: Daily Rep Crew saves your sets to Health as strength workouts with exercise and rep metadata, and imports workouts from other Health-enabled apps here by duration, calories, or daily check-off. Because Apple Health has no standard rep-count type, rep totals from third-party apps don't sync automatically.")
                     .font(AppFont.body)
             }
 
@@ -245,6 +246,10 @@ struct HealthMatchView: View {
         .navigationTitle("Match Health Workouts")
         .navigationBarTitleDisplayMode(.inline)
         .task { await library.refresh(force: true) }
+        .refreshable { await library.refresh(force: true) }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await library.refresh(force: true) } }
+        }
         .refreshable { await library.refresh(force: true) }
         .sheet(item: $newFrom) { group in
             NewChallengeView(fromHealth: group.name) { goal in pair(group, with: goal) }

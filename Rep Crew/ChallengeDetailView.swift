@@ -11,6 +11,7 @@ import SwiftData
 struct ChallengeDetailView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     let challenge: Challenge
 
     @State private var customGoal: ExerciseGoal?
@@ -19,6 +20,14 @@ struct ChallengeDetailView: View {
     @State private var confirmingClose = false
     @State private var runningRoutine = false
     @State private var editingExercises = false
+    @State private var promptingNameFor: PendingInviteAction?
+    @State private var showShareSheet = false
+    @State private var refreshTick = 0
+
+    private enum PendingInviteAction: Identifiable {
+        case shareSheet, contactInvite
+        var id: Int { self == .shareSheet ? 0 : 1 }
+    }
     @State private var closeFailed: String?
     /// Read so this screen redraws the moment a closing arrives (ChallengeClose.swift).
     @AppStorage(CrewSettings.closedChallenges) private var closedChallenges = ""
@@ -100,47 +109,67 @@ struct ChallengeDetailView: View {
             if !removed { CrewMessagesSection(challenge: challenge) }
 
             Section {
-                // REM: One share, not two (his word 10-22: "its a duplicate share sheet"). Progress first,
-                // the join link under it, so whoever gets it can tap in.
-                ShareLink(item: shareText) {
-                    Label("Share Challenge", systemImage: "square.and.arrow.up").font(AppFont.bodyBold)
+                if !challenge.crewID.isEmpty {
+                    HStack {
+                        Text("Join Code").font(AppFont.body)
+                        Spacer()
+                        Text(Invite.joinCode(for: challenge.crewID))
+                            .font(AppFont.bodyBold)
+                            .monospaced()
+                            .textSelection(.enabled)
+                    }
                 }
-                // REM: his word: "import from apple contacts so they can invite someone to the crew" ·
-                // "i want it to be one contact and not all contacts". Same text as Share Challenge,
-                // sent to the one phone number or email picked.
-                Button { ContactsPresenter.shared.invite(text: shareText) } label: {
-                    Label("Invite a Contact", systemImage: "person.crop.circle.badge.plus").font(AppFont.bodyBold)
+                // RC.001 & RC.002: Prompt once for display name if blank before sharing; ensure published so join code works.
+                if name.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Button {
+                        promptingNameFor = .shareSheet
+                    } label: {
+                        Label("Share Challenge", systemImage: "square.and.arrow.up").font(AppFont.bodyBold)
+                    }
+                    Button {
+                        promptingNameFor = .contactInvite
+                    } label: {
+                        Label("Invite a Contact", systemImage: "person.crop.circle.badge.plus").font(AppFont.bodyBold)
+                    }
+                } else {
+                    ShareLink(item: shareText) {
+                        Label("Share Challenge", systemImage: "square.and.arrow.up").font(AppFont.bodyBold)
+                    }
+                    .simultaneousGesture(TapGesture().onEnded { publishForJoinCode() })
+                    Button {
+                        publishForJoinCode()
+                        ContactsPresenter.shared.invite(text: shareText)
+                    } label: {
+                        Label("Invite a Contact", systemImage: "person.crop.circle.badge.plus").font(AppFont.bodyBold)
+                    }
                 }
-                // REM: his TestFlight note on build 209: "You should be able to close challenge from within the
-                // challenge" — it was in the ⋯ menu and he couldn't find it. His word 2026-10-31: "yes put it on
-                // the page". Moved here, one place only (not also in ⋯), for the leader, a coach, or anyone at the
-                // leader's level or above (CrewCloud.mayClose).
+                if challenge.leaderID.isEmpty && !challenge.isFinished {
+                    Button { editingExercises = true } label: {
+                        Label("Edit Exercises", systemImage: "slider.horizontal.3").font(AppFont.bodyBold)
+                    }
+                }
                 if canClose {
                     Button(role: .destructive) { confirmingClose = true } label: {
                         Label("Archive Challenge", systemImage: "archivebox.fill").font(AppFont.bodyBold)
                     }
                 }
+                Button(role: .destructive) { confirmingDelete = true } label: {
+                    Label("Delete Challenge", systemImage: "trash").font(AppFont.bodyBold)
+                }
+            } header: {
+                Text("Challenge Actions").font(AppFont.bodyBold).textCase(nil)
             }
         }
         .navigationTitle(challenge.title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    // REM: his ask 2026-10-25 — change a running challenge's units and goals. The leader only:
-                    // the shared record is theirs, so nobody else's edit could reach the crew (EditExercises.swift).
-                    if challenge.leaderID.isEmpty && !challenge.isFinished {
-                        Button { editingExercises = true } label: {
-                            Label("Edit Exercises", systemImage: "slider.horizontal.3")
-                        }
-                    }
-                    Button(role: .destructive) { confirmingDelete = true } label: {
-                        Label("Delete Challenge", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle").font(AppFont.bodyBold)
-                }
-                .accessibilityLabel("More")
+        .refreshable {
+            refreshTick &+= 1
+            CrewCloud.shared.syncRevision &+= 1
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                refreshTick &+= 1
+                CrewCloud.shared.syncRevision &+= 1
             }
         }
         .crewNavGlyphs()
@@ -148,6 +177,18 @@ struct ChallengeDetailView: View {
         .sheet(item: $setGoal) { goal in SetTimerView(goal: goal) }
         .sheet(isPresented: $runningRoutine) { RoutineView(challenge: challenge) }
         .sheet(isPresented: $editingExercises) { EditExercisesView(challenge: challenge) }
+        .sheet(item: $promptingNameFor) { action in
+            PromptNameBeforeInviteSheet {
+                publishForJoinCode()
+                switch action {
+                case .shareSheet: showShareSheet = true
+                case .contactInvite: ContactsPresenter.shared.invite(text: shareText)
+                }
+            }
+        }
+        .sheet(isPresented: $showShareSheet) {
+            ActivityShareSheet(text: shareText)
+        }
         .onAppear { assignCrewID() }
         // Only once something is paired, so opening a challenge never asks for Health access by itself.
         .task { if challenge.countsHealth { await HealthLibrary.shared.refresh() } else { await DailyStats.refreshHealthIfAllowed() } }
@@ -213,6 +254,20 @@ struct ChallengeDetailView: View {
     /// Every copy of a shared challenge carries the same crew ID, so joining twice doesn't duplicate it.
     private func assignCrewID() {
         if challenge.crewID.isEmpty { challenge.crewID = UUID().uuidString }
+    }
+
+    /// Ensures the challenge exists in CloudKit so recipients can join immediately with the short join code (RC.001).
+    private func publishForJoinCode() {
+        assignCrewID()
+        let info = Invite.ChallengeInfo(challenge)
+        let leader = name.trimmingCharacters(in: .whitespaces)
+        let num = crewNumber
+        let link = Invite.testFlightLink(testFlight)
+        let isPublic = challenge.isPublic
+        Task {
+            await CrewCloud.shared.ensurePublished(info, leaderName: leader.isEmpty ? "Crew Leader" : leader,
+                                                   leaderNumber: num, testFlight: link, isPublic: isPublic)
+        }
     }
 
     /// Today's results, then the join link when there is one.
@@ -353,6 +408,9 @@ private struct GoalRow: View {
         entry.goal = goal
         context.insert(entry)
         try? context.save()
+        if goal.unit.isTimed {
+            HealthSets.saveQuickSetIfEnabled(exercise: goal.name, reps: count)
+        }
     }
 
     private func undo() {
@@ -426,6 +484,9 @@ private struct CustomRepsView: View {
                         entry.goal = goal
                         context.insert(entry)
                         try? context.save()
+                        if goal.unit.isTimed {
+                            HealthSets.saveQuickSetIfEnabled(exercise: goal.name, reps: count)
+                        }
                         dismiss()
                     }
                     .font(AppFont.bodyBold)
@@ -439,4 +500,65 @@ private struct CustomRepsView: View {
         }
         .presentationDetents([.medium])
     }
+}
+
+
+/// One-time prompt before sending an invite when an existing account still has a blank display name (RC.002).
+private struct PromptNameBeforeInviteSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage(CrewSettings.name) private var name = ""
+    @State private var typed = ""
+    @FocusState private var focused: Bool
+    let onSaved: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Your display name", text: $typed)
+                        .font(AppFont.heading)
+                        .textContentType(.name)
+                        .focused($focused)
+                        .submitLabel(.done)
+                        .onSubmit(save)
+                } header: {
+                    Text("Add Your Name").font(AppFont.bodyBold).textCase(nil)
+                } footer: {
+                    Text("So your crewmates see your real name on this invite instead of Anonymous. You can change it anytime in Profile.")
+                        .font(AppFont.body)
+                }
+            }
+            .navigationTitle("Before You Share")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.font(AppFont.body)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Continue") { save() }
+                        .font(AppFont.bodyBold)
+                        .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .onAppear { focused = true }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func save() {
+        let trimmed = typed.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        name = trimmed
+        Task { await MyProfile.saveIfChanged() }
+        dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { onSaved() }
+    }
+}
+
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let text: String
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [text], applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

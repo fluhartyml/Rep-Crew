@@ -738,14 +738,14 @@ private struct YouTubePlayer: UIViewRepresentable {
             // The player itself loads inside its frame; only the page's own address loads in the main frame.
             if action.targetFrame?.isMainFrame == false { return .allow }
             if let url = action.request.url, url.host == home?.host || url.scheme == "about" { return .allow }
-            if let url = action.request.url { await askToLeave(url) }
+            if let url = action.request.url { askToLeave(url) }
             return .cancel
         }
 
         /// A link meant for a new window (target=_blank).
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-            if let url = action.request.url { Task { await askToLeave(url) } }
+            if let url = action.request.url { askToLeave(url) }
             return nil
         }
 

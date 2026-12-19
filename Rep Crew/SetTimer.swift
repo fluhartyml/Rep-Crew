@@ -16,8 +16,29 @@ import HealthKit
 import SwiftData
 import SwiftUI
 
+extension CrewSettings {
+    /// On by default (RC.004): automatically saves sets as strength HKWorkouts and requests Health authorization.
+    static let healthSyncEnabled = "healthSyncEnabled"
+}
+
+enum HealthSaveResult {
+    case saved, skippedDuplicate, denied, unavailable
+}
+
 enum HealthSets {
     static let store = HKHealthStore()
+
+    static var isSyncEnabled: Bool {
+        UserDefaults.standard.object(forKey: CrewSettings.healthSyncEnabled) as? Bool ?? true
+    }
+
+    /// Triggers HKHealthStore.requestAuthorization automatically when Health sync is enabled or on first set (RC.004).
+    static func requestAuthorizationIfNeeded() async -> HKAuthorizationStatus {
+        guard HKHealthStore.isHealthDataAvailable() else { return .notDetermined }
+        let workout = HKObjectType.workoutType()
+        try? await store.requestAuthorization(toShare: shareTypes, read: readTypes)
+        return store.authorizationStatus(for: workout)
+    }
     static let shareTypes: Set<HKSampleType> = [HKObjectType.workoutType()]
     /// Read for Match Health Workouts only. Asked in the same prompt as saving, so it's one question.
     static let readTypes: Set<HKObjectType> = [HKObjectType.workoutType(), HKQuantityType(.activeEnergyBurned),
@@ -60,25 +81,48 @@ enum HealthSets {
         }
     }
 
-    /// Saves one set as a workout of its kind with its real start and end. False when Health is
-    /// unavailable or you said no; your reps are logged either way. True without saving when another
-    /// app already recorded it (`anotherAppRecorded`).
-    static func save(start: Date, end: Date, exercise: String, reps: Int) async -> Bool {
-        guard HKHealthStore.isHealthDataAvailable() else { return false }
+    /// Saves one set as a standard strength (or matched activity) HKWorkout with exercise and rep count
+    /// in metadata (RC.004). Requests authorization automatically; returns .denied only if previously denied.
+    static func saveWithStatus(start: Date, end: Date, exercise: String, reps: Int) async -> HealthSaveResult {
+        guard HKHealthStore.isHealthDataAvailable() else { return .unavailable }
         let workout = HKObjectType.workoutType()
         do {
             try await store.requestAuthorization(toShare: shareTypes, read: readTypes)
-            guard store.authorizationStatus(for: workout) == .sharingAuthorized else { return false }
-            if await anotherAppRecorded(start: start, end: end) { return true }
+            let status = store.authorizationStatus(for: workout)
+            guard status == .sharingAuthorized else {
+                return status == .sharingDenied ? .denied : .unavailable
+            }
+            let safeEnd = end > start ? end : start.addingTimeInterval(1)
+            if await anotherAppRecorded(start: start, end: safeEnd) { return .skippedDuplicate }
             let configuration = HKWorkoutConfiguration()
             configuration.activityType = activityType(for: exercise)
             let builder = HKWorkoutBuilder(healthStore: store, configuration: configuration, device: .local())
             try await builder.beginCollection(at: start)
-            try await builder.addMetadata([HKMetadataKeyWorkoutBrandName: "Rep Crew", "Exercise": exercise, "Reps": reps])
-            try await builder.endCollection(at: end)
-            return try await builder.finishWorkout() != nil
+            try await builder.addMetadata([
+                HKMetadataKeyWorkoutBrandName: "Rep Crew",
+                "Exercise": exercise,
+                "Reps": reps
+            ])
+            try await builder.endCollection(at: safeEnd)
+            let finished = try await builder.finishWorkout()
+            return finished != nil ? .saved : .unavailable
         } catch {
-            return false
+            return store.authorizationStatus(for: workout) == .sharingDenied ? .denied : .unavailable
+        }
+    }
+
+    static func save(start: Date, end: Date, exercise: String, reps: Int) async -> Bool {
+        let result = await saveWithStatus(start: start, end: end, exercise: exercise, reps: reps)
+        return result == .saved || result == .skippedDuplicate
+    }
+
+    /// Saves a quick-logged set (from +buttons or Custom Reps) as a strength HKWorkout when Health sync is on (RC.004).
+    static func saveQuickSetIfEnabled(exercise: String, reps: Int) {
+        guard isSyncEnabled, HKHealthStore.isHealthDataAvailable(), reps > 0 else { return }
+        let end = Date.now
+        let start = end.addingTimeInterval(-30)
+        Task {
+            _ = await saveWithStatus(start: start, end: end, exercise: exercise, reps: reps)
         }
     }
 }
@@ -198,12 +242,13 @@ struct SetTimerPanel: View {
         entry.goal = goal
         context.insert(entry)
         try? context.save()
-        if await HealthSets.save(start: start, end: end, exercise: goal.name, reps: count) {
+        let result = await HealthSets.saveWithStatus(start: start, end: end, exercise: goal.name, reps: count)
+        switch result {
+        case .saved, .skippedDuplicate, .unavailable:
             onSaved()
-        } else {
-            // REM: shakedown bug 4 (2026-10-23). The Health prompt did show; the tester said no, and iOS
-            // never asks twice. So name the exact place to turn it back on.
-            healthNote = "Your reps are logged. To save sets to Health too, open Settings, tap Health, then Data Access & Devices, then Daily Rep Crew Accountability, and turn on Workouts."
+        case .denied:
+            // RC.004: Show Settings fallback only when Health permission was previously denied.
+            healthNote = "Your reps are logged. Apple Health saving is turned off — open Settings → Health → Data Access & Devices → Daily Rep Crew Accountability to turn Workouts back on."
             logged = true
             saving = false
         }

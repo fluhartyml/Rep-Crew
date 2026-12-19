@@ -177,6 +177,7 @@ extension CrewCloud {
 }
 
 struct InboxView: View {
+    @Environment(\.scenePhase) private var scenePhase
     let challenges: [Challenge]
     let openInvite: (Invite) -> Void
     @AppStorage(CrewSettings.inboxOpened) private var openedAt = 0.0
@@ -217,6 +218,13 @@ struct InboxView: View {
         .navigationTitle("Inbox")
         .refreshable { await load() }
         .task { await load() }
+        .task(id: CrewCloud.shared.syncRevision) {
+            guard CrewCloud.shared.syncRevision > 0 else { return }
+            await load()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await load() } }
+        }
         .task {
             try? await Task.sleep(for: Self.slowAfter)
             if !loaded { slow = true }
@@ -270,7 +278,7 @@ struct InboxView: View {
             Button { unread.remove(item.id); openInvite(invite) } label: { label }
         case .newMembers:
             NavigationLink(value: CrewScreen.newMembers) { label }.simultaneousGesture(opened)
-        case .person(let sender):
+        case .person(_):
             // REM: FIXED 2026-11-07 — his report on build 168 (amber 100): "When I click on the welcome letter from James to
             // REM: read more, it takes me to his account. I can't read the rest of the letter." The row shows 3 lines and
             // REM: tapping opened the sender's profile, so no screen ever showed a whole message. Now tapping opens the

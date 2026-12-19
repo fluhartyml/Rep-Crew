@@ -67,24 +67,38 @@ struct Invite: Codable, Equatable, Identifiable {
 
     // MARK: Message
 
-    /// The text the share sheet sends: what the challenge is, then install, then join.
-    /// REM: shakedown bug 2 (2026-10-23), "the words aren't blue". Messages never makes a repcrew://
-    /// link tappable, so step 2 is done inside the app instead (his "yes do B"). Public challenges
-    /// show under Other challenges with Ask to Join; a private one has no way in from the text.
+    /// Short 6-character join code derived deterministically from a challenge's crewID (RC.001).
+    static func joinCode(for crewID: String) -> String {
+        let clean = crewID.filter { $0.isLetter || $0.isNumber }.uppercased()
+        return String(clean.prefix(6))
+    }
+
+    /// The App Store link once live; while empty on beta builds, invites use the direct TestFlight link.
+    static let appStoreLink = ""
+
+    /// The text the share sheet sends (RC.001): short, plain message with the direct TestFlight public
+    /// invite link (or App Store link once live), a one-line two-step instruction, and a short join code
+    /// so the invited person can join immediately even if a deep link doesn't survive installation.
     func message(isPublic: Bool) -> String {
+        let installURL = Self.appStoreLink.isEmpty ? Self.testFlightLink(testFlight) : Self.appStoreLink
         var lines: [String] = []
         if let challenge {
             let goals = challenge.goals.map { $0.exerciseUnit.goalText($0.target, name: $0.name) }.joined(separator: " and ")
-            lines.append("\(from) challenged you on Rep Crew: \(challenge.title). \(goals) a day for \(challenge.days) days, starting \(Self.displayDay(challenge.startDay)).")
+            lines.append("\(from) challenged you on Daily Rep Crew: \(challenge.title) (\(goals) a day for \(challenge.days) days, starting \(Self.displayDay(challenge.startDay))).")
         } else {
-            lines.append("\(from) invited you to join their crew on Rep Crew.")
+            lines.append("\(from) invited you to join their crew on Daily Rep Crew.")
         }
         lines.append("")
-        lines.append("1. Install Rep Crew with TestFlight: \(testFlight)")
-        if let challenge, isPublic {
-            lines.append("2. Open Rep Crew, find \(challenge.title) under Other challenges, and tap Ask to Join.")
+        if Self.appStoreLink.isEmpty {
+            lines.append("1. Install TestFlight first, then tap this link a second time to open Daily Rep Crew: \(installURL)")
         } else {
-            lines.append("2. Open Rep Crew and sign in.")
+            lines.append("1. Download Daily Rep Crew: \(installURL)")
+        }
+        if let challenge {
+            let code = Self.joinCode(for: challenge.crewID)
+            lines.append("2. Join code: \(code) — open Daily Rep Crew, tap Join with Code, and enter \(code).")
+        } else {
+            lines.append("2. Open Daily Rep Crew and sign in.")
         }
         return lines.joined(separator: "\n")
     }

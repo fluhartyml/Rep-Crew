@@ -128,10 +128,24 @@ extension CrewCloud {
 
 struct GodModeSection: View {
     let isOn: Bool
+    @AppStorage(NotificationSettings.headCoachNotifyAllActivityKey) private var headCoachAllActivity = false
 
     var body: some View {
         if isOn {
             Section {
+                if GodMode.isOwner {
+                    NavigationLink {
+                        HeadCoachOverviewView()
+                    } label: {
+                        Label("All Crew Challenges", systemImage: "eye.fill").font(AppFont.bodyBold)
+                    }
+                    Toggle(isOn: $headCoachAllActivity) {
+                        Label("Notify on all crew activity", systemImage: "bell.badge.fill").font(AppFont.bodyBold)
+                    }
+                    .onChange(of: headCoachAllActivity) { _, _ in
+                        Task { await CrewCloud.shared.subscribeHeadCoachAllActivity() }
+                    }
+                }
                 NavigationLink {
                     GodModeView()
                 } label: {
@@ -171,10 +185,137 @@ struct GodModeSection: View {
                     }
                 }
             } header: {
-                // REM: His word 2026-10-22: call it "Coach Mode" on screen. The code keeps GodMode.
-                Text("Coach Mode").font(AppFont.bodyBold).textCase(nil)
+                // RC.005: User-facing copy is strictly "Head Coach" (never "God Mode").
+                Text(GodMode.isOwner ? "Head Coach" : "Coach").font(AppFont.bodyBold).textCase(nil)
             }
         }
+    }
+}
+
+/// Head Coach (level 255) read visibility across all active challenges — public and private (RC.005).
+struct HeadCoachOverviewView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var items: [CrewCloud.HeadCoachChallengeItem] = []
+    @State private var loaded = false
+
+    var body: some View {
+        List {
+            if loaded && items.isEmpty {
+                Text("No active crew challenges right now.").font(AppFont.body)
+            }
+            ForEach(items) { item in
+                NavigationLink {
+                    HeadCoachChallengeDetailView(item: item)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(item.listing.info.title).font(AppFont.bodyBold)
+                            Spacer()
+                            Text(item.isPublic ? "Public" : "Private")
+                                .font(AppFont.body)
+                                .foregroundStyle(item.isPublic ? .green : .secondary)
+                        }
+                        Text("Leader: \(item.listing.leaderName)").font(AppFont.body).foregroundStyle(.secondary)
+                        Text(item.listing.status + " · " + item.listing.goalsText)
+                            .font(AppFont.body).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+        .navigationTitle("All Crew Challenges")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+        .refreshable { await load() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await load() } }
+        }
+    }
+
+    private func load() async {
+        items = await CrewCloud.shared.allChallengesForHeadCoach()
+        loaded = true
+    }
+}
+
+/// Head Coach read-only view of one challenge's participants and rep logs (RC.005).
+struct HeadCoachChallengeDetailView: View {
+    let item: CrewCloud.HeadCoachChallengeItem
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var participants: [(id: String, name: String)] = []
+    @State private var logs: [CrewCloud.HeadCoachRepLog] = []
+    @State private var loaded = false
+
+    var body: some View {
+        List {
+            Section {
+                Text(item.listing.info.title).font(AppFont.heading)
+                Text("Leader: \(item.listing.leaderName)").font(AppFont.body)
+                Text("Visibility: \(item.isPublic ? "Public" : "Private")").font(AppFont.body)
+                Text("Join code: \(Invite.joinCode(for: item.id))").font(AppFont.body)
+                Text(item.listing.goalsText).font(AppFont.body).foregroundStyle(.secondary)
+            } header: {
+                Text("Challenge").font(AppFont.bodyBold).textCase(nil)
+            }
+
+            Section {
+                if loaded && participants.isEmpty {
+                    Text("No participants recorded yet.").font(AppFont.body).foregroundStyle(.secondary)
+                }
+                ForEach(participants, id: \.id) { member in
+                    NavigationLink {
+                        ProfileView(target: ProfileTarget(id: member.id, name: member.name), showsDone: false)
+                    } label: {
+                        Text(member.name).font(AppFont.bodyBold)
+                    }
+                }
+            } header: {
+                Text("Participants (\(participants.count))").font(AppFont.bodyBold).textCase(nil)
+            }
+
+            Section {
+                if loaded && logs.isEmpty {
+                    Text("No rep logs yet.").font(AppFont.body).foregroundStyle(.secondary)
+                }
+                ForEach(logs) { log in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(log.memberName).font(AppFont.bodyBold)
+                            Spacer()
+                            Text("Day \(log.dayNumber)").font(AppFont.body).foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Text("\(log.reps) reps").font(AppFont.body)
+                            if log.complete {
+                                Label("Goal met", systemImage: "checkmark.circle.fill")
+                                    .font(AppFont.body).foregroundStyle(.green)
+                            }
+                            Spacer()
+                            Text(log.updatedAt.formatted(date: .abbreviated, time: .shortened))
+                                .font(AppFont.body).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text("Rep Logs").font(AppFont.bodyBold).textCase(nil)
+            }
+        }
+        .navigationTitle(item.listing.info.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+        .refreshable { await load() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await load() } }
+        }
+    }
+
+    private func load() async {
+        async let p = CrewCloud.shared.participants(crewID: item.id)
+        async let l = CrewCloud.shared.repLogs(crewID: item.id)
+        participants = await p
+        logs = await l
+        loaded = true
     }
 }
 

@@ -124,3 +124,85 @@ struct JoinView: View {
         dismiss()
     }
 }
+
+/// Join any challenge immediately with its 6-character join code (RC.001).
+struct JoinWithCodeView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var code = ""
+    @State private var searching = false
+    @State private var errorNote: String?
+    @State private var foundInvite: Invite?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("6-character code (e.g. A1B2C3)", text: $code)
+                        .font(AppFont.heading)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .focused($focused)
+                        .submitLabel(.search)
+                        .onSubmit { Task { await lookup() } }
+                        .accessibilityIdentifier("joinCodeField")
+                    Button {
+                        Task { await lookup() }
+                    } label: {
+                        if searching {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text("Looking up challenge…").font(AppFont.bodyBold)
+                            }
+                            .frame(maxWidth: .infinity)
+                        } else {
+                            Text("Find Challenge").font(AppFont.bodyBold).frame(maxWidth: .infinity)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(ButtonGreen.filled)
+                    .disabled(searching || cleanedCode.count < 4)
+                    .accessibilityIdentifier("findChallengeButton")
+                } header: {
+                    Text("Join Code").font(AppFont.bodyBold).textCase(nil)
+                } footer: {
+                    Text("Enter the short join code from your invite message to open and join the challenge right away.")
+                        .font(AppFont.body)
+                }
+
+                if let errorNote {
+                    Section {
+                        Text(errorNote).font(AppFont.body).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Join with Code")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.font(AppFont.body)
+                }
+            }
+            .sheet(item: $foundInvite, onDismiss: { dismiss() }) { invite in
+                JoinView(invite: invite)
+            }
+        }
+    }
+
+    private var cleanedCode: String {
+        code.filter { $0.isLetter || $0.isNumber }.uppercased()
+    }
+
+    private func lookup() async {
+        let target = cleanedCode
+        guard target.count >= 4 else { return }
+        searching = true
+        errorNote = nil
+        if let invite = await CrewCloud.shared.findChallenge(byJoinCode: target) {
+            foundInvite = invite
+        } else {
+            errorNote = "No active challenge matched code \(target). Double-check the code or ask the sender to share again."
+        }
+        searching = false
+    }
+}

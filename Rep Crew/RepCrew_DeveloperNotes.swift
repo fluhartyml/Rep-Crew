@@ -999,3 +999,45 @@
 //  → 10 XP location · 10 XP email · 50 XP for doing them all · 100 XP bonus for joining the mailing list.
 //  XP = the existing POINTS system (Rewards.swift: points, Rep Level, leagues) — add these as one-time awards
 //  like the widget's 25. No mailing list exists yet.
+
+
+// MARK: - 2026 DEC 18 — Amber Sheet RC.001–RC.007 (Smitty live test fixes & features)
+//
+// Built and verified across MW Duo (iOS 27.1) and MW 16e (iOS 27.0) at Standard, XXXL, and AX3
+// (6/6 XCUITest suites passed, 0 compiler errors, 0 Swift warnings, 0 accessibility audit failures).
+// Floor kept at iOS 17.0. Zero ⋯ ellipsis menus anywhere in the app.
+//
+//   RC.001  Invite share text now sends the direct TestFlight public invite link
+//           (https://testflight.apple.com/join/twgbfqUS, switching to appStoreLink once live),
+//           a one-line two-step TestFlight instruction, and a deterministic 6-character join code
+//           derived from crewID. Added JoinWithCodeView ("Join with Code" on Home) and
+//           CrewCloud.findChallenge(byJoinCode:) using existing Production-indexed endsAt.
+//   RC.002  Sign in with Apple requests [.fullName, .email] and captures full name via
+//           PersonNameComponentsFormatter, saving to CloudKit Profile. Added editable Display Name
+//           directly inside Profile settings and a one-time PromptNameBeforeInviteSheet when an
+//           existing account has a blank name before sharing an invite.
+//   RC.003  Audited and hardened CloudKit push subscriptions (resilient per-subscription saving,
+//           reliable crew message predicate, new CrewPhoto photo-<crewID> subscription, new
+//           public-challenges subscription, syncRevision bump on remote push) plus scenePhase == .active
+//           foreground refresh and .refreshable pull-to-refresh on Home, ChallengeDetailView,
+//           PhotoBoardSection, CrewMessagesSection, and InboxView.
+//   RC.004  Added HealthSets.requestAuthorizationIfNeeded() and "Sync Workouts with Apple Health"
+//           toggle in Settings; both timed sets and quick-logged/custom sets automatically request
+//           Health authorization and save standard strength HKWorkouts with Exercise + Reps metadata,
+//           showing the Settings fallback only when previously denied. HealthMatchView supports
+//           two-way sync at the HKWorkout level with clear copy that HealthKit has no standard
+//           rep-count quantity type for automatic third-party rep sync.
+//   RC.005  Strictly "Head Coach" UI copy (never "God Mode"). Head Coach (level 255) gets
+//           All Crew Challenges read visibility across public and private challenges, participants,
+//           and rep logs, plus an opt-in "Notify on all crew activity" toggle (off by default).
+//   RC.006  Member profile contact buttons now default to OFF (opt-in) and show Message (sms:),
+//           FaceTime Audio (facetime-audio:), and FaceTime Video (facetime:) when opted in with a
+//           reachable phone number or Apple Account email.
+//   RC.007  PhotoBoardSection upgraded to multi-photo PhotosPicker (maxSelectionCount: 5, JPEG
+//           compressed before CloudKit upload), adaptive photo grid, and full-screen swipeable
+//           PhotoGalleryViewer with visible labeled actions (zero ⋯ menu).
+//
+// CloudKit Schema Note:
+//   CloudKit Production schema was NOT touched or deployed. All RC.001–RC.007 features use existing
+//   Production-indexed fields on CrewChallenge, CrewMessage, CrewPhoto, Membership, Progress, and Profile,
+//   so no Production schema migration is required for this pass.

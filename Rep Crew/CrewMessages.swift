@@ -211,14 +211,7 @@ extension CrewCloud {
             if !stale.isEmpty { _ = try? await db.modifySubscriptions(saving: [], deleting: stale) }
         }
         guard !subscriptions.isEmpty else { return }
-        do {
-            _ = try await db.modifySubscriptions(saving: subscriptions, deleting: [])
-        } catch let error as CKError where error.code == .unknownItem || error.code == .partialFailure {
-            // Before the first message is ever sent there is no CrewMessage type to subscribe to.
-            // The next launch after someone sends one picks it up.
-        } catch {
-            status = "Couldn't turn on crew notifications: \(error.localizedDescription)"
-        }
+        await saveSubscriptionsResiliently(subscriptions)
     }
 
     /// Just this crew's, after you send in it: saves without touching any other subscription.
@@ -228,15 +221,11 @@ extension CrewCloud {
         _ = try? await db.modifySubscriptions(saving: crewSubscriptions(crewID), deleting: [])
     }
 
-    /// A subscription has one fixed category, so one-way announcements get their own (no reply actions)
-    /// and the regular one leaves them out. Both sit under the challenge's one switch.
+    /// One reliable CloudKit subscription per challenge (RC.003): avoids != predicates that CloudKit
+    /// can silently drop on some indexed fields, so every crew message and announcement triggers a push.
     private func crewSubscriptions(_ crewID: String) -> [CKQuerySubscription] {
-        let oneWay = CrewMessage.Kind.announcementOneWay.rawValue
-        return [subscription(id: "crew-\(crewID)", NSPredicate(format: "crewID == %@ AND toID == %@ AND kind != %@",
-                                                               crewID, CrewMessage.everyone, oneWay)),
-                subscription(id: "oneway-\(crewID)", NSPredicate(format: "crewID == %@ AND toID == %@ AND kind == %@",
-                                                                 crewID, CrewMessage.everyone, oneWay),
-                             category: CrewNotifications.oneWayCategory)]
+        [subscription(id: "crew-\(crewID)", NSPredicate(format: "crewID == %@ AND toID == %@",
+                                                        crewID, CrewMessage.everyone))]
     }
 
     private func subscription(id: String, _ predicate: NSPredicate, category: String = CrewNotifications.category) -> CKQuerySubscription {
@@ -271,9 +260,9 @@ extension CrewCloud {
 
 /// Reply and Reply All, typed right on the notification.
 final class CrewNotifications: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
-    static let category = "CREW_MESSAGE"
+    nonisolated static let category = "CREW_MESSAGE"
     /// One-way announcements: no Reply or Reply All on the lock screen.
-    static let oneWayCategory = "CREW_ANNOUNCEMENT"
+    nonisolated static let oneWayCategory = "CREW_ANNOUNCEMENT"
     private static let reply = "REPLY"
     private static let replyAll = "REPLY_ALL"
 
@@ -297,11 +286,19 @@ final class CrewNotifications: NSObject, UIApplicationDelegate, UNUserNotificati
         _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
     }
 
-    /// A crew notification arrived: recount the inbox for the app icon (InboxBadge.recount), so it matches Home.
-    func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
-        guard CKNotification(fromRemoteNotificationDictionary: userInfo) != nil else { return .noData }
-        await InboxBadge.recount()
-        return .newData
+    /// A crew notification arrived: recount the inbox badge and bump syncRevision so active views refresh (RC.003).
+    func application(_ application: UIApplication,
+                     didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+                     fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
+        guard CKNotification(fromRemoteNotificationDictionary: userInfo) != nil else {
+            completionHandler(.noData)
+            return
+        }
+        Task {
+            await MainActor.run { CrewCloud.shared.syncRevision &+= 1 }
+            await InboxBadge.recount()
+            completionHandler(.newData)
+        }
     }
 
     // Show crew messages even while the app is open.
@@ -337,6 +334,7 @@ final class CrewNotifications: NSObject, UIApplicationDelegate, UNUserNotificati
 
 struct CrewMessagesSection: View {
     let challenge: Challenge
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(CrewSettings.name) private var name = ""
     @State private var messages: [CrewMessage] = []
     @State private var composing = false
@@ -425,6 +423,10 @@ struct CrewMessagesSection: View {
             Text("Crew messages").font(AppFont.bodyBold).textCase(nil)
         }
         .task(id: challenge.crewID) { await load() }
+        .task(id: CrewCloud.shared.syncRevision) { await load() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await load() } }
+        }
         .sheet(item: $profileOf, onDismiss: { Task { await load() } }) { ProfileView(target: $0) }
     }
 

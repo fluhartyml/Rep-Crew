@@ -83,7 +83,8 @@ enum MyProfile {
 
     private static func isPrivate(_ key: String) -> Bool { defaults.bool(forKey: key) }
 
-    static var allowsMemberContact: Bool { defaults.object(forKey: CrewSettings.profileAllowMemberContact) as? Bool ?? true }
+    /// Off by default (RC.006): members must opt in before Message / FaceTime buttons appear on their profile.
+    static var allowsMemberContact: Bool { defaults.object(forKey: CrewSettings.profileAllowMemberContact) as? Bool ?? false }
 
     @MainActor static var signature: String {
         ([CrewSettings.name, CrewSettings.profilePhone, CrewSettings.profileEmail,
@@ -359,7 +360,7 @@ struct MyProfileSection: View {
     @AppStorage(CrewSettings.profilePhonePrivate) private var phonePrivate = false
     @AppStorage(CrewSettings.profileEmailPrivate) private var emailPrivate = false
     @AppStorage(CrewSettings.profileFaceTimePrivate) private var facetimePrivate = false
-    @AppStorage(CrewSettings.profileAllowMemberContact) private var allowMemberContact = true
+    @AppStorage(CrewSettings.profileAllowMemberContact) private var allowMemberContact = false
     @State private var picked: PhotosPickerItem?
     @State private var note: String?
     @State private var pickedBanner: PhotosPickerItem?
@@ -432,6 +433,12 @@ struct MyProfileSection: View {
             Button { showingMine = true } label: {
                 Label("View Your Profile and Timeline", systemImage: "person.crop.rectangle").font(AppFont.bodyBold)
             }
+            TextField("Display name", text: $myName)
+                .font(AppFont.body)
+                .textContentType(.name)
+                .submitLabel(.done)
+                .onSubmit { Task { await MyProfile.saveIfChanged() } }
+                .accessibilityIdentifier("profileDisplayNameField")
             TextField("Phone", text: $phone)
                 .font(AppFont.body)
                 .keyboardType(.phonePad)
@@ -465,7 +472,7 @@ struct MyProfileSection: View {
         } footer: {
             // REM: his word: "they have to manually add their contact info that way they can omit or
             // use alternate contact info". Sign in with Apple gives a name only.
-            Text("Everything here is optional. Your crewmates see your photo and a button for each way you fill in. Leave any blank to keep it private, or switch on Coaches only to share it with coaches and no one else. Your preferred contact shows next to your name in the Crew Directory. Switch off Allow other crew members to contact you and only coaches can reach you.")
+            Text("Contact info is optional and off by default for other crew members. Turn on Allow other crew members to contact you and enter a phone number or Apple Account email to show Message, FaceTime Audio, and FaceTime Video buttons on your profile. Leave it off or mark any field Coaches only to keep it private.")
                 .font(AppFont.body)
         }
         .onChange(of: picked) { _, item in
@@ -538,7 +545,7 @@ struct ProfilePhoto: View {
     private static let colors: [Color] = [.blue, .orange, .green, .purple, .red, .teal, .indigo, .pink]
     /// Summed scalars, not hashValue: Swift seeds hashValue fresh on every launch.
     private var color: Color {
-        seed.isEmpty ? .secondary : Self.colors[seed.unicodeScalars.reduce(0) { $0 + Int($1.value) } % Self.colors.count]
+        seed.isEmpty ? .primary : Self.colors[seed.unicodeScalars.reduce(0) { $0 + Int($1.value) } % Self.colors.count]
     }
 
     var body: some View {
@@ -547,12 +554,12 @@ struct ProfilePhoto: View {
             if let image = CrewCloud.shared.avatarOverrides[seed] ?? image {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
-                Image(systemName: "dumbbell.fill").resizable().scaledToFit().padding(size * 0.2)
-                    .foregroundStyle(color)
+                Image(systemName: "dumbbell.fill").resizable().scaledToFit().padding(size * 0.22)
+                    .foregroundStyle(seed.isEmpty ? Color.white : color)
             }
         }
         .frame(width: size, height: size)
-        .background(color.opacity(0.15))
+        .background(seed.isEmpty ? ButtonGreen.filled : color.opacity(0.15))
         .clipShape(Circle())
         .accessibilityHidden(true)
     }
@@ -674,6 +681,37 @@ struct ProfileView: View {
                     }
                 }
                 TimelineSection(memberID: target.id, name: savedName)
+
+                if !isMine {
+                    Section {
+                        if profile?.photo != nil {
+                            Button { confirming = .report } label: {
+                                Label("Report Photo", systemImage: "exclamationmark.bubble").font(AppFont.bodyBold)
+                            }
+                            if GodMode.isOn {
+                                Button(role: .destructive) { confirming = .remove } label: {
+                                    Label("Remove Photo", systemImage: "trash").font(AppFont.bodyBold)
+                                }
+                            }
+                        }
+                        if banner != nil {
+                            Button { confirming = .reportBanner } label: {
+                                Label("Report Banner", systemImage: "exclamationmark.bubble").font(AppFont.bodyBold)
+                            }
+                            if GodMode.isOn {
+                                Button(role: .destructive) { confirming = .removeBanner } label: {
+                                    Label("Remove Banner", systemImage: "trash").font(AppFont.bodyBold)
+                                }
+                            }
+                        }
+                        Button(role: .destructive) { confirming = .block } label: {
+                            Label("Block \(name)", systemImage: "hand.raised.fill").font(AppFont.bodyBold)
+                        }
+                    } header: {
+                        Text("Safety").font(AppFont.bodyBold).textCase(nil)
+                    }
+                }
+
                 if note != nil || failed {
                     Section {
                         if let note { Text(note).font(AppFont.body) }
@@ -691,39 +729,7 @@ struct ProfileView: View {
                         Button("Done") { dismiss() }.font(AppFont.bodyBold)
                     }
                 }
-                if !isMine {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Menu {
-                            if profile?.photo != nil {
-                                Button { confirming = .report } label: {
-                                    Label("Report Photo", systemImage: "exclamationmark.bubble")
-                                }
-                                // REM: his word: "coach level remove". No challenge here, so no leader.
-                                if GodMode.isOn {
-                                    Button(role: .destructive) { confirming = .remove } label: {
-                                        Label("Remove Photo", systemImage: "trash")
-                                    }
-                                }
-                            }
-                            if banner != nil {
-                                Button { confirming = .reportBanner } label: {
-                                    Label("Report Banner", systemImage: "exclamationmark.bubble")
-                                }
-                                if GodMode.isOn {
-                                    Button(role: .destructive) { confirming = .removeBanner } label: {
-                                        Label("Remove Banner", systemImage: "trash")
-                                    }
-                                }
-                            }
-                            Button { confirming = .block } label: {
-                                Label("Block \(name)", systemImage: "hand.raised.fill")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle").font(AppFont.bodyBold)
-                        }
-                        .accessibilityLabel("More")
-                    }
-                }
+                // Safety actions live as visible labeled rows in the profile list (no ⋯ menu).
             }
             .confirmationDialog(question, isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
                                 titleVisibility: .visible, presenting: confirming) { action in
@@ -756,23 +762,31 @@ struct ProfileView: View {
         sending = false
     }
 
-    /// One per way they filled in; a blank field shows nothing.
+    /// Opt-in contact buttons (RC.006): Message (sms:), FaceTime Audio (facetime-audio:),
+    /// FaceTime Video (facetime:), plus Call and Email when provided. Shown only when the member
+    /// opted in and provided a reachable phone number or Apple Account email.
     @ViewBuilder private var contactButtons: some View {
         if let profile {
-            if let url = Self.url("tel:", Self.dialable(profile.phone)) {
-                Link(destination: url) { Label("Call", systemImage: "phone.fill").font(AppFont.bodyBold) }
+            let phoneDigits = Self.dialable(profile.phone)
+            let appleHandle = Self.handle(profile.facetime).isEmpty
+                ? (phoneDigits.isEmpty ? Self.handle(profile.email) : phoneDigits)
+                : Self.handle(profile.facetime)
+            let smsTarget = phoneDigits.isEmpty ? appleHandle : phoneDigits
+
+            if let url = Self.url("sms:", smsTarget) {
+                Link(destination: url) { Label("Message", systemImage: "message.fill").font(AppFont.bodyBold) }
             }
-            if let url = Self.url("sms:", Self.dialable(profile.phone)) {
-                Link(destination: url) { Label("Text", systemImage: "message.fill").font(AppFont.bodyBold) }
+            if let url = Self.url("facetime-audio:", appleHandle) {
+                Link(destination: url) { Label("FaceTime Audio", systemImage: "phone.circle.fill").font(AppFont.bodyBold) }
+            }
+            if let url = Self.url("facetime:", appleHandle) {
+                Link(destination: url) { Label("FaceTime Video", systemImage: "video.fill").font(AppFont.bodyBold) }
+            }
+            if let url = Self.url("tel:", phoneDigits) {
+                Link(destination: url) { Label("Call", systemImage: "phone.fill").font(AppFont.bodyBold) }
             }
             if let url = Self.url("mailto:", profile.email.trimmingCharacters(in: .whitespaces)) {
                 Link(destination: url) { Label("Email", systemImage: "envelope.fill").font(AppFont.bodyBold) }
-            }
-            if let url = Self.url("facetime-audio:", Self.handle(profile.facetime)) {
-                Link(destination: url) { Label("FaceTime Audio", systemImage: "phone.circle.fill").font(AppFont.bodyBold) }
-            }
-            if let url = Self.url("facetime:", Self.handle(profile.facetime)) {
-                Link(destination: url) { Label("FaceTime Video", systemImage: "video.fill").font(AppFont.bodyBold) }
             }
         }
     }

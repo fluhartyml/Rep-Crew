@@ -40,6 +40,7 @@ struct ContentView: View {
     @State private var showingSettings = false
     @State private var messagingHeadCoach = false
     @State private var joining: Invite?
+    @State private var joiningWithCode = false
     @State private var path = NavigationPath()
     /// Head coach announcements not yet accepted on this phone (MustRead.swift).
     @State private var mustRead: [CrewMessage] = []
@@ -137,6 +138,12 @@ struct ContentView: View {
                         }
                         MyEventsSection(events: myEvents) { Task { await loadMyEvents() } }
                         invitations
+                        Section {
+                            Button { joiningWithCode = true } label: {
+                                Label("Join with Code", systemImage: "number.square.fill").font(AppFont.bodyBold)
+                            }
+                            .accessibilityIdentifier("joinWithCodeButton")
+                        }
                         if tier >= .messageBase { CrewBoardsSection(challenges: active) }
                         // A brand-new member with nothing yet still sees "Join Your First Challenge" right on Home.
                         if firstTime { crewChallenges(title: "Join Your First Challenge") }
@@ -239,6 +246,11 @@ struct ContentView: View {
             .sheet(isPresented: $showingAbout) { AboutView() }
             .sheet(isPresented: $showingSettings) { SettingsView() }
             .sheet(item: $joining) { JoinView(invite: $0) }
+            .sheet(isPresented: $joiningWithCode) { JoinWithCodeView() }
+            .task(id: cloud.syncRevision) {
+                guard cloud.syncRevision > 0 else { return }
+                await syncCrew()
+            }
             .onChange(of: openedURL, initial: true) { _, url in
                 guard let url else { return }
                 openedURL = nil
@@ -428,7 +440,11 @@ struct ContentView: View {
         let inbox = await cloud.inbox(crewIDs: inboxCrewIDs, led: inboxLed)
         await InboxBadge.set(InboxBadge.unread(inbox, since: inboxOpened))
         // Each respects its Settings → Notifications switch, so one turned off isn't re-created here.
-        await cloud.subscribe(crewIDs: challenges.map(\.crewID).filter { !$0.isEmpty }, listedCrewIDs: listings.map(\.id))
+        let activeCrewIDs = challenges.map(\.crewID).filter { !$0.isEmpty }
+        await cloud.subscribe(crewIDs: activeCrewIDs, listedCrewIDs: listings.map(\.id))
+        await cloud.subscribeToPhotos(crewIDs: activeCrewIDs)
+        await cloud.subscribeToPublicChallenges()
+        await cloud.subscribeHeadCoachAllActivity()
         await cloud.subscribeToJoinRequests()
         await cloud.subscribeToInvites()
         await cloud.subscribeToNewMembers()

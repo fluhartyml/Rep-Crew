@@ -16,6 +16,9 @@ struct SettingsView: View {
 
     /// Off by default: the crew sees minutes and calories only when you switch this on (Leaderboard.swift).
     @AppStorage(CrewSettings.shareHealth) private var shareHealth = false
+    /// On by default (RC.004): saves sets as strength HKWorkouts and requests Health authorization automatically.
+    @AppStorage(CrewSettings.healthSyncEnabled) private var healthSyncEnabled = true
+    @State private var healthDeniedNote = false
     @AppStorage(CrewSettings.name) private var name = ""
     @AppStorage(CrewSettings.testFlight) private var testFlight = ""
     @AppStorage(CrewSettings.crewNumber) private var crewNumber = 0
@@ -52,8 +55,24 @@ struct SettingsView: View {
                 BodyStatsSection()
 
                 Section {
-                    // REM: amber 002.2 — the Health permission, on or off, and a way to change it.
-                    if HKHealthStore.isHealthDataAvailable() { PermissionAccessRow(kind: .health) }
+                    if HKHealthStore.isHealthDataAvailable() {
+                        Toggle(isOn: $healthSyncEnabled) {
+                            Text("Sync Workouts with Apple Health").font(AppFont.bodyBold)
+                        }
+                        .onChange(of: healthSyncEnabled) { _, isOn in
+                            guard isOn else { healthDeniedNote = false; return }
+                            Task {
+                                let status = await HealthSets.requestAuthorizationIfNeeded()
+                                healthDeniedNote = (status == .sharingDenied)
+                            }
+                        }
+                        if healthDeniedNote {
+                            Text("Apple Health saving was previously denied. Open Settings → Health → Data Access & Devices → Daily Rep Crew Accountability and turn on Workouts.")
+                                .font(AppFont.body).foregroundStyle(.secondary)
+                        }
+                        // REM: amber 002.2 — the Health permission, on or off, and a way to change it.
+                        PermissionAccessRow(kind: .health)
+                    }
                     NavigationLink { HealthMatchView() } label: {
                         Text("Match Health Workouts").font(AppFont.bodyBold)
                     }
